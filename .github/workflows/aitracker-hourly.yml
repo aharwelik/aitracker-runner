@@ -1,0 +1,243 @@
+name: AITracker Hourly Tier
+
+# THE HOURLY LANE — PLAN-V4 §4.2, created by the W2 workflow split (ARCH D12).
+#
+# Contents (the plan's HOURLY row): token prices, news RSS -> pressure signal,
+# arena Elo, the models.dev differ that feeds the NEW MODELS list, and the
+# model-geometry incremental sweep that keeps D1's one-day model lag honest.
+#
+# Membership is NOT listed here. It lives in `SIDE_COLLECTORS` in
+# AITracker/scripts/collect/index.mjs, tagged `lane: 'hourly'`, where it is
+# reviewed as code. This file names a lane and nothing else.
+#
+# ISOLATION. The orchestrator runs each collector as a child process, so a
+# throw, a hang, an OOM or an `exit 1` all arrive as one recorded failure and
+# the lane keeps going. The lane fails only if EVERY collector failed.
+#
+# SHADOW MODE (ARCH D12). A new collector's shard publishes to
+# `data/live/shadow/` and is read by nothing until it has been green on 3
+# consecutive UTC days; `data/live/shadow/status.json` is the record. Only then
+# does it move to `data/live/`. `data/facts/*` and `data/bench/*` are build-time
+# artefacts, committed to git, and are outside shadow mode by contract.
+#
+# COST. ~24 runs/day of ~1–3 minutes. Unlike the 15-minute lane, hourly cron is
+# delivered reliably by GitHub, so this lane needs no pacemaker.
+
+on:
+  schedule:
+    # :05 — off the hour, where the runner queue is shortest, and clear of the
+    # 15-minute lane's marks (2/17/32/47) so the two never contend for the
+    # published data/live/ tree.
+    - cron: '5 * * * *'
+  workflow_dispatch:
+    inputs:
+      only:
+        description: 'Comma-separated collector ids to run (default: the whole lane)'
+        type: string
+        required: false
+      commit:
+        description: 'Commit durable build-time outputs if they changed'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  # Queue, never cancel: this lane rsyncs and pushes, and a run killed mid-write
+  # is the one failure mode worth avoiding. Same reasoning as the LIVE lane's
+  # writer job.
+  group: aitracker-hourly
+  cancel-in-progress: false
+
+jobs:
+  hourly:
+    name: Hourly collectors
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: github.repository == 'aharwelik/aitracker-runner'
+
+    steps:
+      - name: Checkout (AITracker subtree only)
+        uses: actions/checkout@v4
+        with:
+          repository: aharwelik/bluetechgreen-site
+          ssh-key: ${{ secrets.SITE_DEPLOY_KEY }}
+          fetch-depth: 1
+          sparse-checkout: |
+            AITracker
+            .github/workflows
+          sparse-checkout-cone-mode: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # ── P3 · the open W0 probe (PLAN-V4 §4.4 row 1, GATE W0 note) ────────
+      # W0 closed with "P3 GITHUB_TOKEN ceiling probe rides the next workflow-
+      # surgery commit (W2 split)". This is that commit, and this is the probe.
+      #
+      # It has to run INSIDE Actions because that is the only place the built-in
+      # GITHUB_TOKEN exists: a personal token's 5,000/hr says nothing about the
+      # Actions token's ceiling, and §4.4 row 1 records the documented 1,000/hr
+      # as UNCONFIRMED. The number printed here is the real one, from the real
+      # token, in the real environment — recorded into
+      # design/v4/recon/W0-PROBES.md from this run's log.
+      - name: P3 — GITHUB_TOKEN rate-limit ceiling probe
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -o pipefail
+          curl -sS -H "Authorization: Bearer ${GH_TOKEN}" \
+                   -H "Accept: application/vnd.github+json" \
+                   -H "X-GitHub-Api-Version: 2022-11-28" \
+                   https://api.github.com/rate_limit > /tmp/rate.json || {
+            echo "::warning title=P3 probe failed::rate_limit endpoint unreachable"; exit 0; }
+          echo "--- raw resources.core / search / graphql ---"
+          node -e '
+            const r = require("/tmp/rate.json").resources || {};
+            const rows = ["core","search","graphql","code_search"].filter((k) => r[k]);
+            for (const k of rows) {
+              const x = r[k];
+              console.log(`${k.padEnd(12)} limit ${String(x.limit).padStart(6)} · remaining ${String(x.remaining).padStart(6)} · resets ${new Date(x.reset*1000).toISOString()}`);
+            }
+            const core = r.core || {};
+            const budget = 160;                       // §4.4: 120 models + 40 methods, shared pool
+            console.log("");
+            console.log(`PLAN-V4 §4.4 row 1 records 1,000/hr as DOCUMENTED-but-unprobed.`);
+            console.log(`Measured core ceiling this run: ${core.limit ?? "unknown"}/hr.`);
+            console.log(`Our budget (budget.mjs github-core pool): ${budget}/hr = ${core.limit ? Math.round(budget/core.limit*100) : "?"}% of it.`);
+            if (core.limit && budget > core.limit) console.log("::error title=Budget exceeds ceiling::budget.mjs github-core must be lowered below the measured ceiling.");
+          ' | tee /tmp/p3.txt
+          {
+            echo "### P3 · GITHUB_TOKEN rate ceiling (measured in Actions)"
+            echo ""
+            echo '```'
+            cat /tmp/p3.txt
+            echo '```'
+            echo ""
+            echo "Copy this block into \`AITracker/design/v4/recon/W0-PROBES.md\` under P3."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ── Collect ─────────────────────────────────────────────────────────
+      - name: Run the hourly lane
+        id: lane
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          REDDIT_CLIENT_ID: ${{ secrets.REDDIT_CLIENT_ID }}
+          REDDIT_CLIENT_SECRET: ${{ secrets.REDDIT_CLIENT_SECRET }}
+        run: |
+          ORCH=AITracker/scripts/collect/index.mjs
+          if [ ! -f "$ORCH" ]; then
+            echo "::error title=Orchestrator missing::$ORCH not found."
+            exit 1
+          fi
+          ONLY=""
+          if [ -n "${{ inputs.only }}" ]; then ONLY="--only=${{ inputs.only }}"; fi
+          node "$ORCH" --lane=hourly $ONLY
+          echo "--- data/live after the lane ---"
+          ls -laR AITracker/data/live 2>/dev/null | head -60 || echo "(nothing written)"
+
+      # ── Publish this lane's shards ──────────────────────────────────────
+      - name: Publish hourly shards to Hostinger
+        if: always()
+        env:
+          SSH_HOST: ${{ secrets.FTP_HOST }}
+          SSH_USER: ${{ secrets.FTP_USER }}
+          SSH_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          if [ ! -d AITracker/data/live ] || [ -z "$(ls -A AITracker/data/live 2>/dev/null)" ]; then
+            echo "::warning title=No live data::the hourly lane produced nothing to publish."
+            exit 0
+          fi
+          if [ -z "$SSH_KEY" ] || [ -z "$SSH_HOST" ] || [ -z "$SSH_USER" ]; then
+            echo "::warning title=No SSH secrets::skipping publish."
+            exit 0
+          fi
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/aitracker_key
+          chmod 600 ~/.ssh/aitracker_key
+          DEST="/home/${SSH_USER}/domains/bluetechgreen.com/public_html/AITracker/data/live"
+          # NO --delete, on purpose. data/live/ is gitignored, so this runner's
+          # checkout starts empty and contains ONLY what this lane just wrote:
+          # its own shards, its shadow tree and the status file. Deleting
+          # anything not in that set would wipe the LIVE lane's prices four
+          # times an hour. Additive publish + the LIVE lane's own scoped delete
+          # is the single-writer map (PLAN-V4 §4.2) expressed in rsync.
+          rsync -az \
+            --rsync-path="mkdir -p ${DEST} && rsync" \
+            -e "ssh -o StrictHostKeyChecking=no -o ConnectTimeout=30 -p 65002 -i ~/.ssh/aitracker_key" \
+            AITracker/data/live/ \
+            "${SSH_USER}@${SSH_HOST}:${DEST}/"
+          rm -f ~/.ssh/aitracker_key
+          echo "Published $(find AITracker/data/live -type f | wc -l | tr -d ' ') file(s)."
+
+      # ── Commit the build-time outputs (facts/bench), never data/live ─────
+      - name: Stage durable outputs
+        id: stage
+        if: always()
+        run: |
+          git config user.name "AITracker Bot"
+          git config user.email "bot@bluetechgreen.com"
+          git add -A -- AITracker/data/facts AITracker/data/bench 2>/dev/null || true
+          # Belt and braces: data/live is gitignored, and it stays that way.
+          git reset -q -- AITracker/data/live || true
+
+          RAW=$(git diff --cached --name-only | wc -l | tr -d ' ')
+          MEANINGFUL=$(git diff --cached -U0 \
+            | grep -E '^[+-]' \
+            | grep -vE '^(\+\+\+|---)' \
+            | grep -vEi '"?(builtAt|generatedAt|checkedAt|computedAt|seenAt|fetchedAt|lastBuildDate)"?' \
+            | wc -l | tr -d ' ')
+          echo "files_staged=$RAW" >> "$GITHUB_OUTPUT"
+          echo "meaningful_lines=$MEANINGFUL" >> "$GITHUB_OUTPUT"
+          echo "Staged $RAW file(s); $MEANINGFUL meaningful changed line(s)."
+          if [ "$MEANINGFUL" -eq 0 ]; then
+            git reset -q
+            echo "should_commit=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_commit=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Commit and push
+        if: ${{ always() && steps.stage.outputs.should_commit == 'true' && (github.event_name != 'workflow_dispatch' || inputs.commit) }}
+        run: |
+          git commit -q -m "AITracker hourly tier $(date -u +%Y-%m-%dT%H:%MZ)" \
+                        -m "${{ steps.stage.outputs.meaningful_lines }} changed line(s) across ${{ steps.stage.outputs.files_staged }} file(s) under data/facts and data/bench. Live shards are published by rsync and are never committed."
+          for attempt in 1 2 3; do
+            if git push origin HEAD:main; then echo "Pushed on attempt $attempt."; exit 0; fi
+            echo "::warning::Push rejected (attempt $attempt) — rebasing and retrying."
+            git pull --rebase --autostash origin main || true
+          done
+          echo "::error::Could not push after 3 attempts."
+          exit 1
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### AITracker hourly tier"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Lane result | ${{ steps.lane.outcome }} |"
+            echo "| Files staged | ${{ steps.stage.outputs.files_staged || '0' }} |"
+            echo "| Committed | ${{ steps.stage.outputs.should_commit || 'false' }} |"
+            echo ""
+            if [ -f AITracker/data/live/shadow/status.json ]; then
+              echo "**Shadow-mode clock** (3 green UTC days promotes a shard out of \`data/live/shadow/\`):"
+              echo ""
+              echo '```'
+              node -e '
+                const s = require("./AITracker/data/live/shadow/status.json");
+                for (const [id, e] of Object.entries(s.collectors || {})) {
+                  console.log(`${id.padEnd(18)} ${e.state.padEnd(7)} streak ${e.streak}/${s.requiredGreenDays}` +
+                    (e.lastOk === false ? `  last run FAILED: ${e.lastError}` : ""));
+                }
+              '
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

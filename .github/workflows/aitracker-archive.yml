@@ -1,0 +1,193 @@
+name: AITracker Weekly Archive
+
+# THE ARCHIVE LANE — PLAN-V4 §4.2 WEEKLY row, ARCH D12, charter B4.
+#
+# Two jobs that only a weekly cadence should ever do:
+#
+#  1. FOLD. `data/live/` is a WINDOW — gitignored, capped, rsynced with a scoped
+#     --delete. `data/history/` is the RECORD — committed, append-only, forever.
+#     This job folds the window into the record so charter B4 ("all data
+#     compounds: old data is never discarded") is a cron contract instead of a
+#     hope, with git as the durable audit trail (ARCH D12). A day already in the
+#     archive is never rewritten: a published historical price that changes
+#     later is indistinguishable from a fabricated one.
+#
+#  2. PRUNE. `AITracker/a/` holds content-hashed immutable assets. deploy.yml
+#     ships them with a --delete-free rsync precisely so superseded builds
+#     survive on the host: HTML is cached 300s, so a page served just before a
+#     deploy can still ask for the previous build's file (ARCH D2). That comment
+#     in deploy.yml names THIS job as the owner of the >=30-day sweep. So the
+#     sweep happens here, and only here, and it deletes a host file only when it
+#     is BOTH older than 30 days AND absent from the current repo — an
+#     asset still in the repo is never removed, whatever its age.
+
+on:
+  schedule:
+    # Sunday 04:40 UTC — after the daily lane (03:20) has finished writing, and
+    # nowhere near the LIVE marks.
+    - cron: '40 4 * * 0'
+  workflow_dispatch:
+    inputs:
+      prune_assets:
+        description: 'Also prune superseded a/ assets (local + host >30d)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: aitracker-archive
+  cancel-in-progress: false
+
+jobs:
+  archive:
+    name: Fold history, prune assets
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: github.repository == 'aharwelik/aitracker-runner'
+
+    steps:
+      - name: Checkout (AITracker subtree only)
+        uses: actions/checkout@v4
+        with:
+          repository: aharwelik/bluetechgreen-site
+          ssh-key: ${{ secrets.SITE_DEPLOY_KEY }}
+          fetch-depth: 1
+          sparse-checkout: |
+            AITracker
+            .github/workflows
+          sparse-checkout-cone-mode: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # ── 1 · Fold the live window into committed history (B4) ────────────
+      - name: Fold data/live into data/history
+        id: fold
+        run: |
+          ORCH=AITracker/scripts/collect/index.mjs
+          if [ ! -f "$ORCH" ]; then
+            echo "::error title=Orchestrator missing::$ORCH not found."
+            exit 1
+          fi
+          # The runner's data/live/ is empty (gitignored), so the lane seeds
+          # itself from our OWN published copy — the same self-seed the price
+          # and index series have always used, through fetchPolite.
+          node "$ORCH" --lane=archive
+          echo "--- data/history ---"
+          ls -la AITracker/data/history 2>/dev/null | head -20 || echo "(none yet)"
+
+      # ── 2 · Prune superseded hashed assets (ARCH D2's >=30-day rule) ─────
+      - name: Set up Node 22 for the asset build
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.prune_assets }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: AITracker/package-lock.json
+
+      - name: Install build dependencies
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.prune_assets }}
+        working-directory: AITracker
+        run: npm ci
+
+      - name: Prune superseded assets in the repo
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.prune_assets }}
+        working-directory: AITracker
+        run: |
+          # --prune drops files no longer reachable from the current manifest.
+          # It is safe to run here and nowhere else: the HOST keeps its copies
+          # for another 30 days (next step), which is the window ARCH D2 needs.
+          node scripts/build-assets.mjs --prune
+
+      - name: Prune host assets older than 30 days and absent from the repo
+        if: ${{ (github.event_name != 'workflow_dispatch' || inputs.prune_assets) && success() }}
+        env:
+          SSH_HOST: ${{ secrets.FTP_HOST }}
+          SSH_USER: ${{ secrets.FTP_USER }}
+          SSH_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          if [ -z "$SSH_KEY" ] || [ -z "$SSH_HOST" ] || [ -z "$SSH_USER" ]; then
+            echo "::warning title=No SSH secrets::skipping host prune."
+            exit 0
+          fi
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/aitracker_key
+          chmod 600 ~/.ssh/aitracker_key
+          SSH="ssh -o StrictHostKeyChecking=no -o ConnectTimeout=30 -p 65002 -i ~/.ssh/aitracker_key"
+          DEST="/home/${SSH_USER}/domains/bluetechgreen.com/public_html/AITracker/a"
+
+          # Two conditions, computed on the runner where they are easy to read
+          # and easy to audit in the log:
+          #   OLD   = on the host and untouched for more than 30 days
+          #   GONE  = not in the repo's current a/ (the keep-list)
+          # A file is deleted only if it is BOTH. The list is printed before
+          # anything is removed, so a bad sweep is visible in the run log rather
+          # than discovered on a broken page.
+          ls -1 AITracker/a | sort > /tmp/keep.txt
+          echo "keep-list: $(wc -l < /tmp/keep.txt | tr -d ' ') current asset(s) — immune at any age"
+
+          if ! $SSH "${SSH_USER}@${SSH_HOST}" "cd ${DEST} && find . -maxdepth 1 -type f -mtime +30 | sed 's|^\./||'" | sort > /tmp/old.txt; then
+            echo "::warning title=Host prune skipped::could not list ${DEST} (no a/ directory yet?)"
+            rm -f ~/.ssh/aitracker_key
+            exit 0
+          fi
+          echo "host files older than 30 days: $(wc -l < /tmp/old.txt | tr -d ' ')"
+
+          comm -23 /tmp/old.txt /tmp/keep.txt > /tmp/delete.txt
+          COUNT=$(wc -l < /tmp/delete.txt | tr -d ' ')
+          echo "to prune (old AND no longer in the repo): ${COUNT}"
+          cat /tmp/delete.txt
+          if [ "$COUNT" -gt 0 ]; then
+            $SSH "${SSH_USER}@${SSH_HOST}" "cd ${DEST} && xargs -r rm -f" < /tmp/delete.txt
+            echo "pruned ${COUNT} superseded asset(s)"
+          fi
+          rm -f ~/.ssh/aitracker_key
+
+      # ── 3 · Commit the record ───────────────────────────────────────────
+      - name: Commit history and pruned assets
+        if: always()
+        run: |
+          git config user.name "AITracker Bot"
+          git config user.email "bot@bluetechgreen.com"
+          git add -A -- AITracker/data/history AITracker/a 2>/dev/null || true
+          git reset -q -- AITracker/data/live || true
+          COUNT=$(git diff --cached --name-only | wc -l | tr -d ' ')
+          if [ "$COUNT" -eq 0 ]; then
+            echo "Nothing to archive this week."
+            exit 0
+          fi
+          git commit -q -m "AITracker weekly archive $(date -u +%Y-%m-%d)" \
+                        -m "$COUNT file(s): append-only history fold (B4) and superseded-asset prune (ARCH D2)."
+          for attempt in 1 2 3; do
+            if git push origin HEAD:main; then echo "Pushed on attempt $attempt."; exit 0; fi
+            echo "::warning::Push rejected (attempt $attempt) — rebasing and retrying."
+            git pull --rebase --autostash origin main || true
+          done
+          echo "::error::Could not push after 3 attempts."
+          exit 1
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### AITracker weekly archive"
+            echo ""
+            if [ -f AITracker/data/history/index.json ]; then
+              node -e '
+                const i = require("./AITracker/data/history/index.json");
+                console.log(`| | |`);
+                console.log(`|---|---|`);
+                console.log(`| Symbols archived | ${i.symbols} |`);
+                console.log(`| Total observed days | ${i.totalDays} |`);
+                console.log(`| Updated | ${i.updatedAt} |`);
+              '
+            else
+              echo "No archive index yet — nothing had been published to fold."
+            fi
+            echo ""
+            echo "\`data/live/\` is a window; \`data/history/\` is the record. A day already in the"
+            echo "record is never rewritten (B4)."
+          } >> "$GITHUB_STEP_SUMMARY"

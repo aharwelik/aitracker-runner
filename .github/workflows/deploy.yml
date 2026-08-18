@@ -1,0 +1,250 @@
+name: Deploy to Hostinger
+# Public runner shell for aharwelik/bluetechgreen-site (private repo Actions are
+# billing-blocked; public standard-runner minutes are free). Checks out the site
+# over a single-repo write deploy key, runs the identical fence, deploys only
+# when the site's HEAD differs from the marker on the host.
+
+on:
+  schedule:
+    - cron: '8,23,38,53 * * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Deploy even if the marker matches HEAD'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-hostinger
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: Changed since last deploy?
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.repository == 'aharwelik/aitracker-runner'
+    outputs:
+      changed: ${{ steps.cmp.outputs.changed }}
+      head: ${{ steps.cmp.outputs.head }}
+      prev: ${{ steps.cmp.outputs.prev }}
+    steps:
+      - name: Compare site HEAD vs deployed marker
+        id: cmp
+        env:
+          SITE_KEY: ${{ secrets.SITE_DEPLOY_KEY }}
+          SSH_HOST: ${{ secrets.FTP_HOST }}
+          SSH_USER: ${{ secrets.FTP_USER }}
+          SSH_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          echo "$SITE_KEY" > ~/.ssh/site_key && chmod 600 ~/.ssh/site_key
+          echo "$SSH_KEY"  > ~/.ssh/host_key && chmod 600 ~/.ssh/host_key
+          HEAD=$(GIT_SSH_COMMAND="ssh -i ~/.ssh/site_key -o StrictHostKeyChecking=no"             git ls-remote git@github.com:aharwelik/bluetechgreen-site.git refs/heads/main | cut -f1)
+          [ -n "$HEAD" ] || { echo "::error::ls-remote returned nothing"; exit 1; }
+          PREV=$(ssh -p 65002 -i ~/.ssh/host_key -o StrictHostKeyChecking=no -o ConnectTimeout=30             "$SSH_USER@$SSH_HOST" 'cat ~/.aitracker-deployed-sha 2>/dev/null' || true)
+          echo "head=$HEAD" >> "$GITHUB_OUTPUT"
+          echo "prev=$PREV" >> "$GITHUB_OUTPUT"
+          if [ "$HEAD" = "$PREV" ] && [ "${{ inputs.force }}" != "true" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"; echo "live already at $HEAD"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"; echo "deploying $PREV -> $HEAD"
+          fi
+          rm -f ~/.ssh/site_key ~/.ssh/host_key
+
+  deploy:
+    name: Fence and deploy
+    needs: gate
+    if: needs.gate.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: aharwelik/bluetechgreen-site
+          ssh-key: ${{ secrets.SITE_DEPLOY_KEY }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Site consistency check
+        run: node scripts/site-consistency-checker.mjs --pre-deploy
+      - name: Homepage top-path audit
+        run: node scripts/homepage-top-path-audit.mjs
+      - name: Site smoke audit
+        run: node scripts/site-smoke-audit.mjs
+      # ── AITracker V4 build chain (PLAN-V4 §3 W0; ARCH D1/D2) ──────────────
+      # Its own Node toolchain on purpose: the site audits above stay pinned to
+      # the Node 20 they were written and proven against, while the AITracker
+      # TypeScript/esbuild chain gets the Node 22 its package.json expects.
+      # These four steps run BEFORE both rsync steps, so a broken typecheck or
+      # build aborts the job with the host untouched — never a half-deploy.
+      - name: Set up Node 22 for the AITracker build chain
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: AITracker/package-lock.json
+      - name: Install AITracker build dependencies
+        working-directory: AITracker
+        run: npm ci
+      - name: Typecheck AITracker sources
+        working-directory: AITracker
+        run: npm run typecheck
+      - name: Build AITracker hashed assets
+        working-directory: AITracker
+        run: node scripts/build-assets.mjs
+      # ── AITracker V4 W5 permanent regression fence (PLAN-V4 §3 W5,
+      # contract W5-fence-ci) ─────────────────────────────────────────────
+      # check-budgets.mjs / mobile-gauntlet.mjs / desktop-gauntlet.mjs. Runs
+      # AFTER the build above and BEFORE both rsync steps below: a red
+      # fence aborts the job here, so the host is never touched by a build
+      # that regressed BLUEPRINT-MOBILE §1's M-1..M-10 findings, reintroduced
+      # a gauge/legend, broke one-chart-one-owner, or busted a §1.4 byte
+      # budget. Same abort-before-rsync discipline as the typecheck/build
+      # steps above. Byte budgets run first — no browser needed, fails fast
+      # and cheaply before the slower Playwright-driven checks spin up.
+      - name: AITracker byte budgets (§1.4, brotli-measured)
+        working-directory: AITracker
+        run: node scripts/check-budgets.mjs
+      - name: Install root fence dependencies (Playwright)
+        run: npm ci
+      - name: Install Playwright Chromium for the fence
+        run: npx playwright install --with-deps chromium
+      - name: AITracker mobile gauntlet (M-1..M-10 regression fence)
+        working-directory: AITracker
+        run: node scripts/mobile-gauntlet.mjs
+      - name: AITracker desktop gauntlet (gauges/legend/provenance/one-chart-one-owner)
+        working-directory: AITracker
+        run: node scripts/desktop-gauntlet.mjs
+      # W5 contract "W5-a11y" — DESIGN R4 + MOBILE AC-13. Landmarks, accessible
+      # names, table semantics, keyboard scrub, contrast (computed, not
+      # eyeballed), forced-colors and reduced-motion, plus a structural
+      # accessibility-tree walk. Runs LAST of the three browser fences because
+      # it drives real interactions (arrow-key scrub, Tab traversal, the search
+      # palette) and is therefore the slowest; a cheap failure should not wait
+      # behind it. NOTE, so nobody quotes this step as something it is not: it
+      # is a STRUCTURAL simulation of a screen-reader walk, never a VoiceOver
+      # or TalkBack pass — those need real AT on real hardware and cannot run
+      # on a runner. The script prints that limitation on every run.
+      - name: AITracker a11y audit (DESIGN R4 / MOBILE AC-13 regression fence)
+        working-directory: AITracker
+        run: node scripts/a11y-audit.mjs
+      - name: Deploy AITracker hashed assets via rsync over SSH
+        env:
+          SSH_HOST: ${{ secrets.FTP_HOST }}
+          SSH_USER: ${{ secrets.FTP_USER }}
+          SSH_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          # ARCH D2: AITracker/a/ holds content-hashed, immutable assets. It ships
+          # in its OWN rsync, deliberately WITHOUT --delete, so superseded builds
+          # survive on the host — HTML is cached 300s, so a page served just before
+          # this deploy can still request the previous build's file for up to five
+          # minutes. Pruning is the weekly archive job's >=30-day sweep, never this
+          # deploy. Assets go FIRST so no HTML can reference a file not yet on disk.
+          # Same 5-attempt backoff as the main deploy (Hostinger IP throttling).
+          # --rsync-path mirrors aitracker-data.yml: rsync only ever creates the
+          # FINAL missing path component, so it builds a/ on the first run but
+          # nothing deeper. Because this step precedes the main rsync, a mkdir
+          # failure here would abort the whole site deploy — cheap insurance.
+          DEST="/home/${SSH_USER}/domains/bluetechgreen.com/public_html/AITracker/a"
+          assets_rsync() {
+            rsync -avz \
+              --rsync-path="mkdir -p ${DEST} && rsync" \
+              -e "ssh -o StrictHostKeyChecking=no -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -p 65002 -i ~/.ssh/deploy_key" \
+              AITracker/a/ "${SSH_USER}@${SSH_HOST}:${DEST}/"
+          }
+          ok=0
+          for attempt in 1 2 3 4 5; do
+            echo "asset rsync attempt $attempt/5"
+            if assets_rsync; then ok=1; echo "Asset deploy succeeded on attempt $attempt"; break; fi
+            echo "Attempt $attempt failed (likely Hostinger IP throttle); backing off $((attempt * 45))s"
+            sleep $((attempt * 45))
+          done
+          rm -f ~/.ssh/deploy_key
+          if [ "$ok" -ne 1 ]; then echo "All 5 asset rsync attempts failed"; exit 1; fi
+      - name: Deploy via rsync over SSH
+        env:
+          SSH_HOST: ${{ secrets.FTP_HOST }}
+          SSH_USER: ${{ secrets.FTP_USER }}
+          SSH_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          # Hostinger intermittently blocks GitHub Actions runner IPs (connection
+          # timeouts on SSH/65002 and FTP/21 alike — see git history). Retry with
+          # backoff so a transient block does not fail the whole deploy.
+          deploy_rsync() {
+            rsync -avz --delete \
+              -e "ssh -o StrictHostKeyChecking=no -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -p 65002 -i ~/.ssh/deploy_key" \
+              --exclude='.git' \
+              --exclude='.github' \
+              --exclude='scripts' \
+              --exclude='config' \
+              --exclude='node_modules' \
+              --exclude='BACKLOG.md' \
+              --exclude='admin-dashboard.html' \
+              --exclude='admin/api/setup.php' \
+              --exclude='remotion-demos' \
+              --exclude='remotion-concepts' \
+              --exclude='.env' \
+              --exclude='NEW_CREDENTIALS.txt' \
+              --exclude='*.md' \
+              --exclude='tests' \
+              --exclude='test-results' \
+              --exclude='screenshots' \
+              --exclude='image-gen' \
+              --exclude='test-live.mjs' \
+              --exclude='screenshot-wd.mjs' \
+              --exclude='playwright.config.js' \
+              --exclude='package.json' \
+              --exclude='package-lock.json' \
+              --exclude='*.sh' \
+              --exclude='*.mjs' \
+              --exclude='DELIVERY-SUMMARY.txt' \
+              --exclude='hubspot-config.php.example' \
+              --exclude='gbp/' \
+              --exclude='AITracker/data/live/' \
+              --exclude='AITracker/research' \
+              --exclude='AITracker/design' \
+              --exclude='AITracker/src/' \
+              --exclude='AITracker/a/' \
+              --exclude='AITracker/package.json' \
+              --exclude='AITracker/package-lock.json' \
+              --exclude='AITracker/tsconfig.json' \
+              --exclude='AITracker/node_modules/' \
+              --exclude='AITracker/data/facts/methods-source-cache/' \
+              ./ "${SSH_USER}@${SSH_HOST}:/home/${SSH_USER}/domains/bluetechgreen.com/public_html/"
+          }
+          ok=0
+          for attempt in 1 2 3 4 5; do
+            echo "rsync deploy attempt $attempt/5"
+            if deploy_rsync; then ok=1; echo "Deploy succeeded on attempt $attempt"; break; fi
+            echo "Attempt $attempt failed (likely Hostinger IP throttle); backing off $((attempt * 45))s"
+            sleep $((attempt * 45))
+          done
+          rm -f ~/.ssh/deploy_key
+          if [ "$ok" -ne 1 ]; then echo "All 5 rsync attempts failed"; exit 1; fi
+      - name: Submit changed URLs to IndexNow and Bing
+        if: success()
+        continue-on-error: true
+        env:
+          GITHUB_EVENT_BEFORE: ${{ needs.gate.outputs.prev }}
+          GITHUB_SHA: ${{ needs.gate.outputs.head }}
+        run: node scripts/submit-indexing.mjs
+      - name: Advance the deployed-sha marker
+        if: success()
+        env:
+          SSH_HOST: ${{ secrets.FTP_HOST }}
+          SSH_USER: ${{ secrets.FTP_USER }}
+          SSH_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          mkdir -p ~/.ssh && echo "$SSH_KEY" > ~/.ssh/marker_key && chmod 600 ~/.ssh/marker_key
+          ssh -p 65002 -i ~/.ssh/marker_key -o StrictHostKeyChecking=no             "$SSH_USER@$SSH_HOST" "echo '${{ needs.gate.outputs.head }}' > ~/.aitracker-deployed-sha"
+          rm -f ~/.ssh/marker_key

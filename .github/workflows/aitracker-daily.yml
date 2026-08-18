@@ -1,0 +1,250 @@
+name: AITracker Daily Tier
+
+# THE DAILY LANE — PLAN-V4 §4.2, created by the W2 workflow split (ARCH D12).
+#
+# Contents (the plan's DAILY row): Epoch benchmark zips, the Wikidata release-
+# date sweep that unlocks the B2 release clamp, the archival price-anchor
+# backfill batch, the methods/accelerators discovery pipeline, the A5 signal
+# baselines that start R-20's 14-day clock, and slow retail (phones, Chinese
+# alternatives, DDR3 ECC memory) whose sources are explicitly once-a-day in
+# §4.4.
+#
+# Membership lives in `SIDE_COLLECTORS` in AITracker/scripts/collect/index.mjs,
+# tagged `lane: 'daily'`. This file names a lane and nothing else.
+#
+# Every collector runs as an isolated child process; one dead source degrades
+# the lane rather than breaking it. New live shards publish to
+# `data/live/shadow/` until 3 consecutive green UTC days (ARCH D12); facts and
+# bench outputs are build-time, committed, and outside shadow mode by contract.
+
+on:
+  schedule:
+    # 03:20 UTC — off the hour and hours away from both the LIVE marks and the
+    # hourly :05, so no two lanes ever write the published tree at once. Late
+    # enough that a US-evening price move is in yesterday's rollup.
+    - cron: '20 3 * * *'
+  workflow_dispatch:
+    inputs:
+      only:
+        description: 'Comma-separated collector ids to run (default: the whole lane)'
+        type: string
+        required: false
+      commit:
+        description: 'Commit durable build-time outputs if they changed'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: aitracker-daily
+  cancel-in-progress: false
+
+jobs:
+  daily:
+    name: Daily collectors
+    runs-on: ubuntu-latest
+    # Long by design: the methods pipeline and the Wikidata sweep are paced by
+    # the budget governor (§4.4 WMF etiquette is 1 req/s), so they are slow on
+    # purpose. Each collector also carries its own child-process timeout.
+    timeout-minutes: 90
+    if: github.repository == 'aharwelik/aitracker-runner'
+
+    steps:
+      - name: Checkout (AITracker subtree only)
+        uses: actions/checkout@v4
+        with:
+          repository: aharwelik/bluetechgreen-site
+          ssh-key: ${{ secrets.SITE_DEPLOY_KEY }}
+          fetch-depth: 1
+          sparse-checkout: |
+            AITracker
+            .github/workflows
+          sparse-checkout-cone-mode: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run the daily lane
+        id: lane
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          REDDIT_CLIENT_ID: ${{ secrets.REDDIT_CLIENT_ID }}
+          REDDIT_CLIENT_SECRET: ${{ secrets.REDDIT_CLIENT_SECRET }}
+          SEMANTIC_SCHOLAR_KEY: ${{ secrets.SEMANTIC_SCHOLAR_KEY }}
+        run: |
+          ORCH=AITracker/scripts/collect/index.mjs
+          if [ ! -f "$ORCH" ]; then
+            echo "::error title=Orchestrator missing::$ORCH not found."
+            exit 1
+          fi
+          ONLY=""
+          if [ -n "${{ inputs.only }}" ]; then ONLY="--only=${{ inputs.only }}"; fi
+          node "$ORCH" --lane=daily $ONLY
+          echo "--- data/live after the lane ---"
+          ls -laR AITracker/data/live 2>/dev/null | head -60 || echo "(nothing written)"
+          echo "--- data/facts ---"
+          ls -la AITracker/data/facts 2>/dev/null | head -30 || echo "(none)"
+
+      # ---------------------------------------------------------------------
+      # THE CITE GATE, AS A HARD STEP (W2-CITE-AUDIT §6.6 / RE-AUDIT §R1 row 6,
+      # §R7 short-list 8: "Wire `npm run gate:cite` and `npm test` into a
+      # workflow — neither runs in CI today.")
+      #
+      # `pipeline.mjs` calls the gate itself and drops the candidates it fails,
+      # so this step is not the first check — it is the INDEPENDENT one. It re-
+      # judges the file that is about to be committed, from the committed
+      # source cache, and its exit code decides whether the commit happens at
+      # all. `continue-on-error` is deliberately absent: an ungated
+      # methods.json must not reach main.
+      #
+      # OFFLINE, and that is the point (fixed after the shadow-day-1 red run).
+      # This step ran `gate:cite` — the LIVE gate — immediately after the lane
+      # had spent all 40 of the §4.4 github-methods requests on repo metadata.
+      # Ten documents came back "budget refused", 24 entries failed
+      # `[R6-unread]`, and the lane went red over the request budget rather
+      # than over anything any entry claimed. Refreshing the cache is the
+      # PIPELINE's job and it now reserves budget for exactly that
+      # (pipeline.mjs §4b `gateReserveFor`); this step's job is to judge, from
+      # the 29-document cache that ships in the repo, and it spends nothing.
+      # An entry whose document is not in that cache is still a FAILURE here —
+      # offline never means unchecked.
+      #
+      # The mutation smoke suite that follows is pure fixtures — no network at
+      # all — and fails the build if any of the six wrong numbers §R4.2 caught
+      # the old gate passing can pass again. `pipeline.test.mjs` pins the merge
+      # semantics that keep a curated deletion deleted.
+      # ---------------------------------------------------------------------
+      - name: Cite gate (hard) — methods.json may not ship unverified
+        id: citegate
+        if: always()
+        working-directory: AITracker
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ ! -f data/facts/methods.json ]; then
+            echo "::error title=No methods.json::the daily lane produced no methods file to gate."
+            exit 1
+          fi
+          npm run gate:cite:offline
+          node --test scripts/methods/cite-check.test.mjs scripts/methods/pipeline.test.mjs
+          # The 54-case cumulative mutation battery (W2-CITE-AUDIT §R8.2, kept as
+          # scripts/methods/cite-check.harness.mjs). Pure fixtures, no network: it
+          # proves the gate still catches every attack three rounds of auditing
+          # found, including the eleven that survived round 3.
+          npm run gate:mutation
+
+      - name: Publish daily shards to Hostinger
+        if: always()
+        env:
+          SSH_HOST: ${{ secrets.FTP_HOST }}
+          SSH_USER: ${{ secrets.FTP_USER }}
+          SSH_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          if [ ! -d AITracker/data/live ] || [ -z "$(ls -A AITracker/data/live 2>/dev/null)" ]; then
+            echo "::warning title=No live data::the daily lane produced nothing to publish."
+            exit 0
+          fi
+          if [ -z "$SSH_KEY" ] || [ -z "$SSH_HOST" ] || [ -z "$SSH_USER" ]; then
+            echo "::warning title=No SSH secrets::skipping publish."
+            exit 0
+          fi
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/aitracker_key
+          chmod 600 ~/.ssh/aitracker_key
+          DEST="/home/${SSH_USER}/domains/bluetechgreen.com/public_html/AITracker/data/live"
+          # NO --delete — same single-writer reasoning as the hourly lane: this
+          # checkout only ever contains what this lane just wrote, and the LIVE
+          # lane owns the deletes inside its own file set.
+          rsync -az \
+            --rsync-path="mkdir -p ${DEST} && rsync" \
+            -e "ssh -o StrictHostKeyChecking=no -o ConnectTimeout=30 -p 65002 -i ~/.ssh/aitracker_key" \
+            AITracker/data/live/ \
+            "${SSH_USER}@${SSH_HOST}:${DEST}/"
+          rm -f ~/.ssh/aitracker_key
+          echo "Published $(find AITracker/data/live -type f | wc -l | tr -d ' ') file(s)."
+
+      - name: Stage durable outputs
+        id: stage
+        if: always()
+        run: |
+          git config user.name "AITracker Bot"
+          git config user.email "bot@bluetechgreen.com"
+          git add -A -- AITracker/data/facts AITracker/data/bench 2>/dev/null || true
+          git reset -q -- AITracker/data/live || true
+
+          RAW=$(git diff --cached --name-only | wc -l | tr -d ' ')
+          MEANINGFUL=$(git diff --cached -U0 \
+            | grep -E '^[+-]' \
+            | grep -vE '^(\+\+\+|---)' \
+            | grep -vEi '"?(builtAt|generatedAt|checkedAt|computedAt|seenAt|fetchedAt|lastBuildDate)"?' \
+            | wc -l | tr -d ' ')
+          echo "files_staged=$RAW" >> "$GITHUB_OUTPUT"
+          echo "meaningful_lines=$MEANINGFUL" >> "$GITHUB_OUTPUT"
+          echo "Staged $RAW file(s); $MEANINGFUL meaningful changed line(s)."
+          if [ "$MEANINGFUL" -eq 0 ]; then
+            git reset -q
+            echo "should_commit=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_commit=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # A red cite gate blocks the commit outright. `Stage durable outputs` runs
+      # `if: always()` so the diff is still visible in the log for triage, but a
+      # file the gate failed never reaches main.
+      - name: Commit and push
+        if: ${{ always() && steps.citegate.outcome == 'success' && steps.stage.outputs.should_commit == 'true' && (github.event_name != 'workflow_dispatch' || inputs.commit) }}
+        run: |
+          git commit -q -m "AITracker daily tier $(date -u +%Y-%m-%d)" \
+                        -m "${{ steps.stage.outputs.meaningful_lines }} changed line(s) across ${{ steps.stage.outputs.files_staged }} file(s) under data/facts and data/bench."
+          for attempt in 1 2 3; do
+            if git push origin HEAD:main; then echo "Pushed on attempt $attempt."; exit 0; fi
+            echo "::warning::Push rejected (attempt $attempt) — rebasing and retrying."
+            git pull --rebase --autostash origin main || true
+          done
+          echo "::error::Could not push after 3 attempts."
+          exit 1
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### AITracker daily tier"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Lane result | ${{ steps.lane.outcome }} |"
+            echo "| Cite gate (methods.json) | ${{ steps.citegate.outcome }} |"
+            echo "| Files staged | ${{ steps.stage.outputs.files_staged || '0' }} |"
+            echo "| Committed | ${{ steps.stage.outputs.should_commit || 'false' }} |"
+            if [ "${{ steps.citegate.outcome }}" != "success" ]; then
+              echo ""
+              echo "**The cite gate failed — nothing was committed.** An entry claims something its"
+              echo "own cited source does not contain, or a cited document could not be read. See"
+              echo "\`AITracker/data/facts/methods-cite-report.json\` and the step log for the"
+              echo "per-entry reason."
+            fi
+            echo ""
+            if [ -f AITracker/data/live/shadow/status.json ]; then
+              echo "**Shadow-mode clock:**"
+              echo ""
+              echo '```'
+              node -e '
+                const s = require("./AITracker/data/live/shadow/status.json");
+                for (const [id, e] of Object.entries(s.collectors || {})) {
+                  console.log(`${id.padEnd(18)} ${e.state.padEnd(7)} streak ${e.streak}/${s.requiredGreenDays}` +
+                    (e.lastOk === false ? `  last run FAILED: ${e.lastError}` : ""));
+                }
+              '
+              echo '```'
+            fi
+            echo ""
+            echo "**Standing key escalation (R-26c).** Every gate re-surfaces each unlanded key with"
+            echo "its quantified coverage cost. Unset secrets in this lane show up above as failed"
+            echo "or degraded collectors — read them as coverage this pipeline is choosing not to"
+            echo "fake."
+          } >> "$GITHUB_STEP_SUMMARY"

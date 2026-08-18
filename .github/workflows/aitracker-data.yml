@@ -1,0 +1,513 @@
+name: AITracker Data Refresh
+
+# THE LIVE (15-MINUTE) LANE — PLAN-V4 §4.2, W2 workflow split.
+#
+# W2 split the cadence tiers the plan already wrote down. This file is now the
+# LIVE tier ONLY: prices, the AIT indices, the manifest heartbeat and the W2
+# quote/intraday shards. Everything slower moved out, by name:
+#
+#   aitracker-hourly.yml   token prices · news · arena Elo · models.dev differ
+#                          · model-geometry incremental sweep · the P3 probe
+#   aitracker-daily.yml    Epoch · Wikidata · price-anchor backfill · methods
+#                          · signal baselines · slow retail (phones/China/DDR3)
+#   aitracker-archive.yml  weekly: fold data/live into committed data/history/
+#                          (B4) and prune superseded a/ assets past 30 days
+#
+# Lane membership is NOT configured here. It lives in ONE reviewed place —
+# `SIDE_COLLECTORS` in AITracker/scripts/collect/index.mjs — and each workflow
+# just names its lane. A cadence change is a code diff, not a YAML edit.
+#
+# Every 15 minutes this lane re-collects prices, rebuilds the catalog, the
+# performance matrix, the generated pages and the discovery layer (sitemap,
+# llms.txt, RSS), pushes the volatile price snapshot straight to the server,
+# and commits the durable outputs ONLY when something real actually changed.
+#
+# Three deliberate design decisions, each with a reason:
+#
+#  1. LIVE PRICES ARE NEVER COMMITTED. They change every run; committing them
+#     would add ~48 commits a day of noise and bloat a repo that is already
+#     400MB packed. They are rsynced directly to AITracker/data/live/ on the
+#     server instead. This is why deploy.yml MUST carry
+#     --exclude='AITracker/data/live/' — its rsync uses --delete and would
+#     otherwise wipe the live prices on the next site deploy. See
+#     AITracker/DEPLOY-CHANGES.md.
+#
+#  2. THE COMMIT IS GATED ON A MEANINGFUL DIFF. Every rebuild rewrites the
+#     builtAt timestamps whether or not any datum moved. Committing that would
+#     fire the deploy workflow 48 times a day for nothing. The gate below strips
+#     timestamp-only lines and skips the commit when nothing else changed.
+#     Verified: a rebuild with no data change produces 0 meaningful lines.
+#
+#  3. IT DOES NOT TOUCH THE EXISTING DEPLOY CHAIN. "Daily Blog Posts" ->
+#     "Deploy to Hostinger" is untouched. When this workflow does commit, the
+#     ordinary push-to-main trigger in deploy.yml publishes the durable output —
+#     which is exactly the desired behaviour, and only when there is something
+#     to publish.
+#
+# Cost note (this repo is PRIVATE, so Actions minutes are metered): the job is
+# kept to roughly a minute by a sparse, shallow checkout of the AITracker
+# subtree only — a full checkout of this repo is 400MB+ packed. At a 15-minute
+# cadence that is ~96 runs/day. Widen the cadence before widening the checkout.
+# The commit gate means the DEPLOY still only fires when a real datum moved.
+
+#
+# ── RELIABLE CADENCE (PLAN-V4 CHANGELOG 2026-08-07, "GitHub cron degradation")
+#
+# The dated finding is real and re-verified on this repo's own run history:
+# `2,17,32,47` delivers roughly one run every 1.5–2.5 HOURS, not four an hour.
+# GitHub treats sub-hourly cron as best-effort and silently down-throttles it.
+# The contracted fix is a self-chaining dispatch: each run sleep-aligns to the
+# next quarter-hour mark and dispatches its own successor with the built-in
+# GITHUB_TOKEN, with `schedule:` demoted to a dead-man restart. It is
+# implemented below, in the `chain` job.
+#
+# IT SHIPS BEHIND A SWITCH, AND HERE IS THE MEASURED REASON.
+# The plan's note assumed "Public repo → standard-runner minutes are free."
+# This repo is PRIVATE (`gh repo view` → isPrivate: true, 2026-08-07), which
+# this file's own original cost note already said. GitHub bills a chained lane
+# by WALL CLOCK, and a pacemaker that sleeps to the next mark is billed for the
+# sleep: ~15 runner-minutes per cycle × 96 cycles = ~1,440 minutes/day
+# ≈ 43,000 minutes/month, against 2,000–3,000 included. That is an owner
+# spending decision, not an engineering one, so the mechanism is built, proven
+# and left OFF until the owner turns it on:
+#
+#     gh variable set AITRACKER_CHAIN --body on      # enable  (paid cadence)
+#     gh variable delete AITRACKER_CHAIN             # disable (cron only)
+#
+# Until then the schedule stands alone and the site's copy says what is true —
+# "up to 96/day as runs land" — per the same CHANGELOG note's honesty fix.
+# Every run re-surfaces this decision in its summary (the R-26c pattern: never
+# block, never let it go quiet).
+
+on:
+  schedule:
+    # Offset off the hour: jobs queued at :00 are the most delayed slot on
+    # GitHub's shared runners. Every 15 minutes. The collectors take ~20s and touch 11 Shopify stores
+    # plus Apple, well inside every source's documented rate limit. Pages left
+    # open poll the published snapshot and repaint in place, so the market keeps
+    # moving on screen between runs.
+    #
+    # With the chain enabled this is the DEAD-MAN RESTART: if a chained run is
+    # cancelled, fails before dispatching, or the chain is disabled, the cron
+    # still brings the lane back. It is never the only trigger by design.
+    - cron: '2,17,32,47 * * * *'
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: 'Commit durable outputs if they changed'
+        type: boolean
+        default: true
+      force_commit:
+        description: 'Commit even if only timestamps changed'
+        type: boolean
+        default: false
+      chain:
+        description: 'Dispatch the next run at the next quarter-hour mark (needs AITRACKER_CHAIN=on)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  # Only so a run can dispatch its own successor (the chain job). Nothing else
+  # in this workflow writes to the Actions API.
+  actions: write
+
+jobs:
+  refresh:
+    name: Collect, rebuild, publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: github.repository == 'aharwelik/aitracker-runner'
+    concurrency:
+      # Concurrency moved from the workflow to the JOB in W2, deliberately.
+      #
+      # The WRITER queues and is never cancelled: a run killed mid-rsync or
+      # mid-push is exactly the half-written-price-file failure the V3 comment
+      # warned about, and that reasoning has not changed.
+      #
+      # The pacemaker below is the opposite — it is cancel-on-overlap, so a
+      # newer run always kills the older sleeper and the lane can never pile up
+      # two chains. Overlap is cancelled where cancelling is free, and queued
+      # where cancelling would cost data. A workflow-level group could not
+      # express both.
+      group: aitracker-data-write
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout (AITracker subtree only)
+        uses: actions/checkout@v4
+        with:
+          repository: aharwelik/bluetechgreen-site
+          ssh-key: ${{ secrets.SITE_DEPLOY_KEY }}
+          fetch-depth: 1
+          sparse-checkout: |
+            AITracker
+            .github/workflows
+          sparse-checkout-cone-mode: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: AITracker/package-lock.json
+
+      # The W5 CSS split made build-pages import build-css, which needs
+      # esbuild — a devDependency this lane never installed because until then
+      # nothing here imported anything. 10 consecutive silent failures
+      # (ERR_MODULE_NOT_FOUND, 2026-08-10T18:32Z→) were Investor Gate FINAL's
+      # Blocker 1: the market was not alive at gate time. The deploy lane has
+      # carried this exact block since W0; this lane inherits it now.
+      - name: Install AITracker build dependencies
+        working-directory: AITracker
+        run: npm ci
+
+      # ── 1. Collect ──────────────────────────────────────────────────────
+      # Collectors are optional and independent. One dead API must never stop
+      # the rebuild — the site is designed to be useful with zero live prices,
+      # so a failed collector degrades the page, it does not break the build.
+      - name: Collect live prices
+        id: collect
+        continue-on-error: true
+        env:
+          EBAY_APP_ID: ${{ secrets.EBAY_APP_ID }}
+          EBAY_CERT_ID: ${{ secrets.EBAY_CERT_ID }}
+          BESTBUY_API_KEY: ${{ secrets.BESTBUY_API_KEY }}
+          REDDIT_CLIENT_ID: ${{ secrets.REDDIT_CLIENT_ID }}
+          REDDIT_CLIENT_SECRET: ${{ secrets.REDDIT_CLIENT_SECRET }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          # The collectors live in scripts/collect/ behind a single orchestrator
+          # that runs each source, degrades past any that lack credentials, and
+          # writes data/live/prices.json. (An earlier version of this step looked
+          # for scripts/collect-*.mjs and found nothing, then said so in a notice
+          # and exited 0 — so every run went green while publishing no prices.
+          # A missing orchestrator is now a hard failure, not a shrug.)
+          ORCH=AITracker/scripts/collect/index.mjs
+          if [ ! -f "$ORCH" ]; then
+            echo "::error title=Collectors missing::$ORCH not found. Collection cannot run."
+            exit 1
+          fi
+          # --lane=live is the default; naming it makes the split explicit at the
+          # call site, so nobody has to read the orchestrator to know that the
+          # hourly and daily collectors are NOT running here.
+          #
+          # Exit 78 (EXIT_PRIOR_STATE_UNKNOWN) is the ONE code this step may not
+          # shrug off. It means the collector could not read our own published
+          # history and refused to compute a series over the top of it. The
+          # publish step below rsyncs this lane's owned files with `--delete`,
+          # so a run that carried on would replace real history with a fresh
+          # one — which is precisely what happened at 2026-08-07T11:33:38Z, when
+          # a ~1-minute 403 from our own origin cost every index six readings.
+          # Recorded as an output because this step is continue-on-error, so
+          # exiting non-zero here would not stop the job on its own.
+          set +e
+          node "$ORCH" --lane=live
+          RC=$?
+          set -e
+          if [ "$RC" -eq 78 ]; then
+            echo "refused=true" >> "$GITHUB_OUTPUT"
+          elif [ "$RC" -ne 0 ]; then
+            echo "::warning title=Collector run degraded::Some sources failed; continuing with the data we have."
+          fi
+          echo "--- data/live after collection ---"
+          ls -la AITracker/data/live 2>/dev/null || echo "(nothing written)"
+          echo "--- W2 shards (quotes/ intraday/) ---"
+          ls -la AITracker/data/live/quotes AITracker/data/live/intraday 2>/dev/null | head -30 || echo "(no shards this run)"
+
+      # Fails the JOB, which is the point: every step below — rebuild, publish,
+      # commit — is skipped, and the server keeps the history this run could not
+      # read. A red run here is the system working, not the system broken.
+      - name: Stop if the collector refused to overwrite unreadable history
+        if: steps.collect.outputs.refused == 'true'
+        run: |
+          echo "::error title=Prior state unreadable::The collector could not read our published history and refused to publish a series based over it. Nothing was written and the live data is untouched. Re-run once the origin answers (PLAN-V4 §5 B4)."
+          exit 1
+
+      # ── 2. Rebuild ──────────────────────────────────────────────────────
+      - name: Build catalog and performance matrix
+        run: node AITracker/scripts/build-catalog.mjs
+
+      # The page generator is owned by another part of the build. Tolerate its
+      # absence (the site still ships a home page and the JSON) and tolerate it
+      # being named build-pages*.mjs.
+      - name: Build pages
+        id: pages
+        run: |
+          shopt -s nullglob
+          gens=(AITracker/scripts/build-pages*.mjs)
+          if [ ${#gens[@]} -eq 0 ]; then
+            echo "::notice::No page generator present yet — skipping page generation."
+            echo "built=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          for g in "${gens[@]}"; do
+            echo "--- $g"
+            node "$g"
+          done
+          echo "built=true" >> "$GITHUB_OUTPUT"
+
+      - name: Build discovery layer (sitemap, llms.txt, robots.txt, feed)
+        run: node AITracker/scripts/build-seo.mjs
+
+      # ── 3. Gate ─────────────────────────────────────────────────────────
+      # Google's scaled-content-abuse policy is the single largest existential
+      # risk to a site that generates one page per SKU. Nothing thin ships —
+      # but "ships" means the PAGE-COMMIT path below, never the price publish.
+      # Gate FINAL round 2: this step hard-failing took the LIVE PRICE FEED
+      # down with it (a thin page on a new vertical starved the heartbeat for
+      # a day). Thin pages must block pages; they must never block prices.
+      # `thin_ok` gates step 6's durable page commit; step 4 always publishes.
+      - name: Thin-content gate (blocks page commit, never the price publish)
+        id: thin
+        continue-on-error: true
+        run: |
+          # Once the page generator exists, producing zero pages is itself a
+          # failure — --require-pages makes that explicit rather than silent.
+          if [ "${{ steps.pages.outputs.built }}" = "true" ]; then
+            node AITracker/scripts/seo-thin-content-check.mjs --require-pages
+          else
+            node AITracker/scripts/seo-thin-content-check.mjs
+          fi
+      - name: Surface a thin-content failure loudly (prices still published)
+        if: ${{ steps.thin.outcome == 'failure' }}
+        run: echo "::error title=Thin-content gate RED::pages are held back from the commit path; the live price publish proceeds. Fix the thin pages — this stays loud until green."
+
+      # ── 4. Publish the volatile snapshot straight to the server ─────────
+      # No deploy needed and no commit: this is the only path live prices take.
+      - name: Publish live prices to Hostinger
+        env:
+          SSH_HOST: ${{ secrets.FTP_HOST }}
+          SSH_USER: ${{ secrets.FTP_USER }}
+          SSH_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          # Guard in shell, not in an `if: hashFiles(...)` expression. These
+          # files are created earlier in this same job, and the hashFiles glob
+          # silently evaluated empty — which skipped the publish and left the
+          # site with no price feed while every step still reported success.
+          # A shell test is deterministic and says what it actually found.
+          if [ ! -d AITracker/data/live ] || [ -z "$(ls -A AITracker/data/live 2>/dev/null)" ]; then
+            echo "::warning title=No live data::AITracker/data/live is empty — collectors produced nothing to publish."
+            exit 0
+          fi
+          echo "Found $(ls -1 AITracker/data/live | wc -l | tr -d ' ') file(s) to publish:"
+          ls -la AITracker/data/live
+          if [ -z "$SSH_KEY" ] || [ -z "$SSH_HOST" ] || [ -z "$SSH_USER" ]; then
+            echo "::warning title=No SSH secrets::Skipping live-price publish."
+            exit 0
+          fi
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/aitracker_key
+          chmod 600 ~/.ssh/aitracker_key
+          DEST="/home/${SSH_USER}/domains/bluetechgreen.com/public_html/AITracker/data/live"
+          # W2 NARROWED THIS DELETE, and the reason is a real bug this split
+          # would otherwise have shipped:
+          #
+          # data/live/ now has more than one producer. The hourly and daily
+          # lanes publish their own shards (and data/live/shadow/) into the same
+          # directory, and every lane starts from a fresh checkout that contains
+          # none of the others' files. An unscoped `--delete` from THIS lane
+          # would therefore wipe the other lanes' shards four times an hour.
+          #
+          # The include/exclude list below is the single-writer map (PLAN-V4
+          # §4.2) expressed in rsync: this lane owns exactly prices.json,
+          # index-history.json, manifest.json, budget-ledger.json, quotes/ and
+          # intraday/, and `--delete` may only ever act inside that set. rsync
+          # protects excluded receiver files from deletion by default (that is
+          # what --delete-excluded exists to switch off), so everything else on
+          # the server is untouched by us. --rsync-path creates the tree on the
+          # very first run, before any site deploy has made it.
+          rsync -az --delete \
+            --include='prices.json' \
+            --include='index-history.json' \
+            --include='manifest.json' \
+            --include='budget-ledger.json' \
+            --include='quotes/' --include='quotes/**' \
+            --include='intraday/' --include='intraday/**' \
+            --exclude='*' \
+            --rsync-path="mkdir -p ${DEST} && rsync" \
+            -e "ssh -o StrictHostKeyChecking=no -p 65002 -i ~/.ssh/aitracker_key" \
+            AITracker/data/live/ \
+            "${SSH_USER}@${SSH_HOST}:${DEST}/"
+          rm -f ~/.ssh/aitracker_key
+          echo "Published $(find AITracker/data/live -maxdepth 2 -type f \
+            \( -name 'prices.json' -o -name 'index-history.json' -o -name 'manifest.json' \
+               -o -name 'budget-ledger.json' -o -path '*/quotes/*' -o -path '*/intraday/*' \) \
+            | wc -l | tr -d ' ') live file(s) owned by this lane."
+
+      # ── 5. Commit the durable outputs, only if they really moved ────────
+      # AND only when the thin-content gate passed: thin pages never reach the
+      # committed (deployable) tree, while the live price publish above has
+      # already gone out regardless. The two paths are decoupled on purpose.
+      - name: Stage durable outputs
+        if: ${{ steps.thin.outcome != 'failure' }}
+        id: stage
+        run: |
+          git config user.name "AITracker Bot"
+          git config user.email "bot@bluetechgreen.com"
+
+          git add -A -- AITracker
+          # Live prices are published by rsync, never committed.
+          git reset -q -- AITracker/data/live || true
+
+          RAW=$(git diff --cached --name-only -- AITracker | wc -l | tr -d ' ')
+
+          # Strip lines that change on every rebuild regardless of the data:
+          # build timestamps, sitemap lastmod, RSS pubDate, the "rebuilt at"
+          # sentences in llms.txt and feed.xml.
+          MEANINGFUL=$(git diff --cached -U0 -- AITracker \
+            | grep -E '^[+-]' \
+            | grep -vE '^(\+\+\+|---)' \
+            | grep -vEi '"?(builtAt|generatedAt|checkedAt|computedAt|seenAt|lastBuildDate)"?' \
+            | grep -vE '<lastmod>|<pubDate>|<lastBuildDate>' \
+            | grep -vE 'Catalog last rebuilt:|Catalog rebuilt ' \
+            | wc -l | tr -d ' ')
+
+          echo "files_staged=$RAW" >> "$GITHUB_OUTPUT"
+          echo "meaningful_lines=$MEANINGFUL" >> "$GITHUB_OUTPUT"
+          echo "Staged $RAW file(s); $MEANINGFUL meaningful changed line(s)."
+
+          if [ "$MEANINGFUL" -eq 0 ] && [ "${{ inputs.force_commit }}" != "true" ]; then
+            echo "Nothing but timestamps moved — leaving the tree clean."
+            git reset -q
+            echo "should_commit=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_commit=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Commit and push
+        if: ${{ steps.stage.outputs.should_commit == 'true' && (github.event_name != 'workflow_dispatch' || inputs.commit) }}
+        run: |
+          git commit -q -m "AITracker data refresh $(date -u +%Y-%m-%dT%H:%MZ)" \
+                        -m "${{ steps.stage.outputs.meaningful_lines }} changed line(s) across ${{ steps.stage.outputs.files_staged }} file(s). Live price snapshot is published separately by rsync and is not in this commit."
+          # The blog bot writes to main too. Rebase and retry rather than fail.
+          for attempt in 1 2 3; do
+            if git push origin HEAD:main; then
+              echo "Pushed on attempt $attempt."
+              exit 0
+            fi
+            echo "::warning::Push rejected (attempt $attempt) — rebasing onto origin/main and retrying."
+            git pull --rebase --autostash origin main || true
+          done
+          echo "::error::Could not push after 3 attempts."
+          exit 1
+
+      # ── 6. Tell Bing/Copilot the pages moved ────────────────────────────
+      # Key file already lives at the site root and is public by design, so no
+      # secret is involved. Best-effort only.
+      - name: Ping IndexNow
+        if: ${{ steps.stage.outputs.should_commit == 'true' && (github.event_name != 'workflow_dispatch' || inputs.commit) }}
+        continue-on-error: true
+        run: |
+          KEY=4b1e000b8987ad9deb713f6369bdb8d0
+          # Only submit pages that build-seo put in the sitemap. That filters out
+          # the per-configuration noindex stubs, which can never be indexed and
+          # would just burn quota.
+          URLS=$(git diff --name-only HEAD~1 HEAD -- AITracker 2>/dev/null \
+            | grep -E '\.html$' \
+            | sed -E 's#^AITracker/#https://bluetechgreen.com/AITracker/#; s#index\.html$##; s#\.html$#/#' \
+            | while read -r u; do grep -qF "<loc>$u</loc>" AITracker/sitemap.xml && echo "$u"; done \
+            | head -100)
+          if [ -z "$URLS" ]; then
+            echo "No page URLs changed; nothing to submit."
+            exit 0
+          fi
+          LIST=$(printf '%s\n' "$URLS" | sed 's/.*/"&"/' | paste -sd, -)
+          curl -sS -X POST 'https://api.indexnow.org/indexnow' \
+            -H 'Content-Type: application/json' \
+            -d "{\"host\":\"bluetechgreen.com\",\"key\":\"${KEY}\",\"keyLocation\":\"https://bluetechgreen.com/${KEY}.txt\",\"urlList\":[${LIST}]}" \
+            -w '\nIndexNow HTTP %{http_code}\n'
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### AITracker data refresh (LIVE tier)"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Files staged | ${{ steps.stage.outputs.files_staged || '0' }} |"
+            echo "| Meaningful changed lines | ${{ steps.stage.outputs.meaningful_lines || '0' }} |"
+            echo "| Committed | ${{ steps.stage.outputs.should_commit || 'false' }} |"
+            echo "| Self-chaining cadence | ${{ vars.AITRACKER_CHAIN == 'on' && 'ON' || 'OFF (cron only)' }} |"
+            echo ""
+            echo "Live prices are published by rsync to \`AITracker/data/live/\` and are never committed."
+            echo ""
+            if [ "${{ vars.AITRACKER_CHAIN }}" != "on" ]; then
+              echo "**Open decision — reliable cadence (PLAN-V4 CHANGELOG 2026-08-07).** GitHub is"
+              echo "delivering this workflow's sub-hourly cron roughly once every 1.5–2.5 hours, not"
+              echo "96 times a day. The self-chaining fix is implemented in the \`chain\` job and is"
+              echo "OFF because this repository is private and GitHub bills a chained lane by wall"
+              echo "clock: ~15 runner-minutes per cycle × 96 = ~1,440 min/day (~43,000 min/month"
+              echo "against 2,000–3,000 included). Turn it on with"
+              echo "\`gh variable set AITRACKER_CHAIN --body on\`. Until then the site's copy says"
+              echo "\"up to 96/day as runs land\", which is what is true."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ── The pacemaker ────────────────────────────────────────────────────────
+  # Sleeps to the next cadence mark, then dispatches this same workflow with the
+  # built-in GITHUB_TOKEN. workflow_dispatch is one of the two events GitHub
+  # documents as EXEMPT from the "GITHUB_TOKEN cannot trigger a workflow" loop
+  # guard, which is what makes self-chaining possible at all.
+  #
+  # Runs after `refresh` whatever `refresh` did: a failed collection must not
+  # stop the clock, or one dead source silently ends the cadence.
+  chain:
+    name: Pace the next run
+    needs: refresh
+    if: >-
+      ${{ always()
+          && vars.AITRACKER_CHAIN == 'on'
+          && github.repository == 'aharwelik/aitracker-runner'
+          && (github.event_name != 'workflow_dispatch' || inputs.chain) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      # Cancel-on-overlap, unlike the writer above. Only one pacemaker may be
+      # alive: if the cron fires while a chained sleeper is waiting, the newer
+      # run's pacemaker cancels the older one and the chain continues from the
+      # newer run. A sleeping job holds nothing but a timer, so cancelling it
+      # costs no data — which is exactly why cancellation is safe HERE and not
+      # in the writer.
+      group: aitracker-data-chain
+      cancel-in-progress: true
+    steps:
+      - name: Sleep to the next quarter-hour mark
+        id: align
+        run: |
+          # Cadence marks must match the cron above and manifest.mjs's
+          # DEFAULT_CADENCE_OFFSETS, or the published "next check" time lies.
+          MARKS="2 17 32 47"
+          SLACK=40          # runner queue + checkout, so the successor STARTS on the mark
+          NOW_M=$((10#$(date -u +%M)))
+          NOW_S=$((10#$(date -u +%S)))
+          NEXT=""
+          for m in $MARKS; do
+            if [ "$m" -gt "$NOW_M" ]; then NEXT=$m; break; fi
+          done
+          # Past the last mark of the hour: wrap to the first mark of the next.
+          if [ -z "$NEXT" ]; then NEXT=$((62)); fi
+          WAIT=$(( (NEXT - NOW_M) * 60 - NOW_S - SLACK ))
+          [ "$WAIT" -lt 15 ] && WAIT=15
+          [ "$WAIT" -gt 900 ] && WAIT=900
+          echo "now $(date -u +%H:%M:%S)Z · next mark :${NEXT} · sleeping ${WAIT}s"
+          echo "waited=$WAIT" >> "$GITHUB_OUTPUT"
+          sleep "$WAIT"
+
+      - name: Dispatch the successor
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh workflow run aitracker-data.yml --ref "${{ github.ref_name }}" -f chain=true
+          echo "dispatched the next LIVE-tier run at $(date -u +%H:%M:%S)Z"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Pacemaker"
+            echo ""
+            echo "Slept ${{ steps.align.outputs.waited || '0' }}s, then dispatched the next run."
+            echo "Billed wall clock for this job is the sleep — see the cost note in the workflow header."
+          } >> "$GITHUB_STEP_SUMMARY"
