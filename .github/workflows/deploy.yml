@@ -211,6 +211,7 @@ jobs:
               --exclude='hubspot-config.php.example' \
               --exclude='gbp/' \
               --exclude='AITracker/data/live/' \
+    --exclude='AITracker/data/edge/' \
               --exclude='AITracker/research' \
               --exclude='AITracker/design' \
               --exclude='AITracker/src/' \
